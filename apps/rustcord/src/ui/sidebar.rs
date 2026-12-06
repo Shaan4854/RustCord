@@ -586,6 +586,14 @@ fn thread_row(ui: &mut Ui, t: &Theme, selected: bool, unread: bool, muted: bool,
     resp
 }
 
+/// An open folder in Rencord's BetterFolders column.
+struct FolderColumn {
+    id: u64,
+    name: Option<String>,
+    color: Option<u32>,
+    guilds: Vec<Id>,
+}
+
 impl RustCord {
     pub fn guild_bar(&mut self, ui: &mut Ui) {
         let t = self.theme.clone();
@@ -605,6 +613,10 @@ impl RustCord {
         let mut drag_start: Option<RailDrag> = None;
         // No tooltips while a server or folder is being dragged.
         let dragging = self.rail_drag.is_some();
+        // Rencord's BetterFolders: an open folder's servers go to their own
+        // column, so its tile leaves the rail unless "keepIcons" says otherwise.
+        let better = self.better_folders_sidebar();
+        let keep_icons = self.better_folders_setting("keepIcons");
 
         // Layout: folders from settings-proto if RustCord has them, else READY order.
         let mut layout: Vec<(Option<u64>, Option<String>, Option<u32>, Vec<Id>)> = self
@@ -653,6 +665,10 @@ impl RustCord {
                 );
                 if rail_tip(home, &t, "Direct Messages").clicked() {
                     clicked = Some(None);
+                    if self.better_folders_setting("closeAllHomeButton") {
+                        self.expanded_folders.clear();
+                        crate::features::save_open_folders(self.config_dir.as_deref(), &self.expanded_folders);
+                    }
                 }
                 // DMs with unread mentions, newest first, each with its count.
                 for id in self.store.dm_list().into_iter().filter(|c| self.store.mentions(*c) > 0) {
@@ -771,7 +787,10 @@ impl RustCord {
                         .map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8))
                         .unwrap_or(t.accent);
                     let fname = name.clone().unwrap_or_else(|| "Server Folder".into());
-                    let expanded = self.expanded_folders.contains(&fid);
+                    let open = self.expanded_folders.contains(&fid);
+                    // With BetterFolders an open folder's servers are in their
+                    // own column; its tile stays here (see its mini icons).
+                    let expanded = open && !better;
                     if expanded {
                         let top = ui.cursor().top();
                         let (rect, r) = ui.allocate_exact_size(vec2(72.0, 48.0), Sense::click_and_drag());
@@ -831,7 +850,13 @@ impl RustCord {
                         let shown = next_row(ui);
                         let unread = shown && ids.iter().any(|g| self.store.guild_unread(*g));
                         let mentions: u32 = ids.iter().map(|g| self.store.guild_mentions(*g)).sum();
-                        let icons: Vec<_> = if shown { ids.iter().map(|g| icon_for(&self.store, *g)).collect() } else { Vec::new() };
+                        // Open in the BetterFolders column, the tile keeps its
+                        // mini icons only with "keepIcons".
+                        let icons: Vec<_> = if shown && (!open || keep_icons) {
+                            ids.iter().map(|g| icon_for(&self.store, *g)).collect()
+                        } else {
+                            Vec::new()
+                        };
                         let r = folder_tile(ui, &t, fcolor, &icons, unread, mentions);
                         if mentions > 0 {
                             mention_rects.push(r.rect);
@@ -897,10 +922,14 @@ impl RustCord {
         if let Some(f) = toggle_folder {
             if !self.expanded_folders.remove(&f) {
                 self.expanded_folders.insert(f);
+                if self.better_folders_setting("closeOthers") {
+                    self.expanded_folders.retain(|e| *e == f);
+                }
             }
             crate::features::save_open_folders(self.config_dir.as_deref(), &self.expanded_folders);
         }
         if let Some(g) = clicked {
+            self.better_folders_after_select(g);
             self.select_guild(g);
         }
         if let Some((g, at)) = guild_menu_at {
@@ -917,11 +946,111 @@ impl RustCord {
             self.open_add_server();
         }
         if read_all {
-            let guilds: Vec<Id> = self.store.guilds.keys().copied().filter(|g| self.store.guild_unread(*g)).collect();
+            // Every server, muted ones too: a muted server's @everyone pings
+            // still show a badge, and Discord's Read All clears them.
+            let guilds: Vec<Id> = self.store.guilds.keys().copied().collect();
             self.mark_guilds_read(&guilds);
         }
     }
 
+    /// Rencord's BetterFolders column: the servers of the open folders, each
+    /// folder's icon above its servers, right of the rail.
+    pub fn folder_sidebar(&mut self, ui: &mut Ui) {
+        let t = self.theme.clone();
+        let mut clicked: Option<Id> = None;
+        let mut toggle: Option<u64> = None;
+        let mut guild_menu_at: Option<(Id, egui::Pos2)> = None;
+        let in_voice = self.store.guilds_in_voice();
+        let icon_px = super::cdn_size(40.0 * ui.ctx().pixels_per_point());
+        let tip_counts = self.rencord.enabled("MemberCount").is_some_and(|e| e.settings.bool("toolTip"));
+        // The open folders, in the rail's order.
+        let folders: Vec<FolderColumn> = self
+            .store
+            .folders
+            .iter()
+            .filter_map(|f| {
+                let id = f.id?;
+                if !self.expanded_folders.contains(&id) {
+                    return None;
+                }
+                let guilds: Vec<Id> = f.guild_ids.iter().copied().filter(|g| self.store.guilds.contains_key(g)).collect();
+                (!guilds.is_empty()).then(|| FolderColumn { id, name: f.name.clone(), color: f.color, guilds })
+            })
+            .collect();
+        let show_icon = self.better_folders_folder_icon(folders.len());
+        let list_h = (ui.available_height() - self.lists_bottom_gap()).max(0.0);
+        ScrollArea::vertical()
+            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+            .auto_shrink([false, false])
+            .drag_to_scroll(false)
+            .max_height(list_h)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(8.0);
+                for folder in &folders {
+                    let fcolor = folder
+                        .color
+                        .map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8))
+                        .unwrap_or(t.accent);
+                    let fname = folder.name.clone().unwrap_or_else(|| "Server Folder".into());
+                    if show_icon {
+                        let (rect, r) = ui.allocate_exact_size(vec2(72.0, 48.0), Sense::click());
+                        if rail_row_shown(ui, rect) {
+                            let tile = Rect::from_min_size(pos2(rect.center().x - 20.0, rect.top()), vec2(40.0, 40.0));
+                            super::fill_squircle(ui.painter(), tile, fcolor.gamma_multiply(0.4));
+                            ui.painter().text(tile.center(), Align2::CENTER_CENTER, icon::FOLDER, icon_font(22.0), fcolor);
+                        }
+                        let r = rail_tip(r, &t, &fname);
+                        if r.clicked() {
+                            toggle = Some(folder.id);
+                        }
+                    }
+                    for g in &folder.guilds {
+                        let (url, gname) = self
+                            .store
+                            .guilds
+                            .get(g)
+                            .map(|gs| (gs.guild.icon_url(icon_px), gs.guild.name.clone()))
+                            .unwrap_or((None, String::new()));
+                        let r = server_icon(
+                            ui,
+                            &t,
+                            IconArgs {
+                                selected: self.current_guild == Some(*g),
+                                unread: self.store.guild_unread(*g),
+                                mentions: self.store.guild_mentions(*g),
+                                url,
+                                label: &acronym(&gname),
+                                voice: in_voice.contains(g),
+                            },
+                        );
+                        let rows = if r.hovered() { voice_tip_rows(&self.store, *g) } else { Vec::new() };
+                        let counts = if r.hovered() && tip_counts { guild_counts_for_tip(&self.store, *g) } else { None };
+                        let r = rail_tip_rows(r, &t, &gname, &rows, counts);
+                        if r.clicked() {
+                            clicked = Some(*g);
+                        }
+                        if r.secondary_clicked() {
+                            guild_menu_at = Some((*g, r.interact_pointer_pos().unwrap_or(r.rect.right_top())));
+                        }
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+        if let Some(f) = toggle {
+            if !self.expanded_folders.remove(&f) {
+                self.expanded_folders.insert(f);
+            }
+            crate::features::save_open_folders(self.config_dir.as_deref(), &self.expanded_folders);
+        }
+        if let Some(g) = clicked {
+            self.better_folders_after_select(Some(g));
+            self.select_guild(Some(g));
+        }
+        if let Some((g, at)) = guild_menu_at {
+            self.open_guild_menu(g, at);
+        }
+    }
     /// While a server or folder is dragged on the rail: it follows the pointer, a line
     /// shows where it lands (or the folder a server drops into lights up), and releasing
     /// it saves the new order to your account. Esc or a release off the rail cancels.
@@ -1819,6 +1948,8 @@ impl RustCord {
         let plus = pb.on_hover_text("Create DM").clicked();
 
         let mut select = None;
+        // A voice channel link under a DM (below) was clicked.
+        let mut join_voice: Option<Id> = None;
         // Pinned DMs first (Discord: its own group, newest message first like the rest).
         let pinned: Vec<Id> = self.store.dm_list().into_iter().filter(|id| self.store.pinned_dms.contains(id)).collect();
         let mut menu_at: Option<(Id, egui::Pos2)> = None;
@@ -1846,6 +1977,12 @@ impl RustCord {
                 Some(u) => self.store.presences.get(&u.id).and_then(super::SubLine::of),
                 None => Some(super::SubLine::Text(format!("{} Members", c.recipients.len() + 1))),
             };
+            // A DM whose friend is in a voice channel you can join: Discord puts
+            // the channel's name under theirs, underlined, and clicking it joins
+            // that channel (the row itself still opens the DM).
+            let voice = recipient
+                .and_then(|u| self.store.voice_channel_of(u.id))
+                .filter(|ch| self.store.channels.get(ch).is_some_and(|c| c.guild_id.is_some() && channel_kind::is_voice(c.kind)));
             let tag = recipient.and_then(|u| u.server_tag());
 
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), super::dense(44.0)), Sense::click());
@@ -1891,7 +2028,7 @@ impl RustCord {
             } else {
                 crate::style::medium(16.0)
             };
-            let name_y = if sub.is_some() { inner.center().y - 7.0 } else { inner.center().y };
+            let name_y = if sub.is_some() || voice.is_some() { inner.center().y - 7.0 } else { inner.center().y };
             let name_pos = pos2(inner.left() + 52.0, name_y);
             let name_rect = match recipient {
                 Some(u) => super::paint_styled_name(&painter, name_pos, Align2::LEFT_CENTER, &name, name_font, u, fg),
@@ -1947,7 +2084,21 @@ impl RustCord {
             if let Some((tag, badge)) = &tag {
                 super::paint_tag_chip(ui, &painter, x, name_y, tag, badge.as_deref(), t);
             }
-            if let Some(sub) = &sub {
+            let mut voice_link = None;
+            if let Some(ch) = voice {
+                // Discord's voice line: speaker glyph, channel name underlined.
+                let label = self.store.channels.get(&ch).map(Store::channel_label).unwrap_or_default();
+                let x = inner.left() + 52.0;
+                let y = inner.center().y + 9.0;
+                painter.text(pos2(x + 7.0, y), Align2::CENTER_CENTER, icon::SPEAK, icon_font(13.0), t.text_muted);
+                let text = super::paint_text_emoji(ui, &painter, pos2(x + 18.0, y), &label, FontId::proportional(14.0), t.text_muted);
+                painter.hline(text.x_range(), text.bottom() + 1.5, Stroke::new(1.0_f32, t.text_muted));
+                let hit = Rect::from_min_max(pos2(x, y - 10.0), pos2(text.right(), y + 10.0));
+                if ui.rect_contains_pointer(hit) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                voice_link = Some(hit);
+            } else if let Some(sub) = &sub {
                 sub.paint(ui, &painter, pos2(inner.left() + 52.0, inner.center().y + 9.0), t.text_muted);
             }
             mention_badge(ui, pos2(inner.right() - 16.0, inner.center().y), mentions);
@@ -1955,11 +2106,18 @@ impl RustCord {
                 hovered_dm = Some(id);
             }
             if resp.clicked() {
-                select = Some(id);
+                let on_link = voice_link.is_some_and(|r| resp.interact_pointer_pos().is_some_and(|p| r.contains(p)));
+                match voice.filter(|_| on_link) {
+                    Some(ch) => join_voice = Some(ch),
+                    None => select = Some(id),
+                }
             }
             if resp.secondary_clicked() {
                 menu_at = Some((id, resp.interact_pointer_pos().unwrap_or(rect.center())));
             }
+        }
+        if let Some(ch) = join_voice {
+            self.join_voice(ch);
         }
         if let Some((id, at)) = menu_at {
             self.open_dm_menu(id, at);
@@ -2225,9 +2383,11 @@ impl RustCord {
             (false, false) if hovered => t.bg_hover,
             _ => Color32::TRANSPARENT,
         };
+        // FakeDeafen's lie, as Vencord's patch of the client's own state has it.
+        let (shown_mute, shown_deaf) = (self.shown_self_mute(), self.shown_self_deaf());
         for (which, glyph, on, tip, kind, more) in [
-            (0, icon::MIC, self.self_mute || self.self_deaf, if self.self_mute || self.self_deaf { "Unmute" } else { "Mute" }, VoiceMenuKind::Input, "Input Options"),
-            (1, icon::HEADPHONES, self.self_deaf, if self.self_deaf { "Undeafen" } else { "Deafen" }, VoiceMenuKind::Output, "Output Options"),
+            (0, icon::MIC, shown_mute, if shown_mute { "Unmute" } else { "Mute" }, VoiceMenuKind::Input, "Input Options"),
+            (1, icon::HEADPHONES, shown_deaf, if shown_deaf { "Undeafen" } else { "Deafen" }, VoiceMenuKind::Output, "Output Options"),
         ] {
             let r = Rect::from_min_size(pos2(buttons_left + which as f32 * 57.0, cy - 16.0), vec2(49.0, 32.0));
             let main = Rect::from_min_size(r.min, vec2(32.0, 32.0));

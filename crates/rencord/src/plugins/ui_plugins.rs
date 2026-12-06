@@ -8,6 +8,7 @@ pub const READ_ALL_ID: &str = "ReadAllNotificationsButton";
 pub const SHOW_ME_YOUR_NAME_ID: &str = "ShowMeYourName";
 pub const TYPING_INDICATOR_ID: &str = "TypingIndicator";
 pub const CALL_TIMER_ID: &str = "CallTimer";
+pub const WHOS_WATCHING_ID: &str = "WhosWatching";
 
 fn meta(id: &'static str, description: &'static str) -> PluginMeta {
     PluginMeta { id, name: id, description, authors: &["RustCord"], vencord_equivalent: Some(id), default_enabled: false }
@@ -86,6 +87,21 @@ impl Plugin for CallTimer {
     }
 }
 
+/// Vencord's WhosWatching: who is watching your stream, listed under the
+/// screenshare in the call (the client reads the viewer list Discord sends
+/// with STREAM_CREATE / STREAM_UPDATE).
+pub struct WhosWatching;
+
+impl Plugin for WhosWatching {
+    fn meta(&self) -> PluginMeta {
+        meta(WHOS_WATCHING_ID, "Shows who is watching your stream, under your screenshare in the call.")
+    }
+
+    fn settings(&self) -> Vec<SettingDef> {
+        vec![SettingDef::bool("showPanel", "Show the spectators panel", "List the spectators under the screenshare in the call.", true)]
+    }
+}
+
 /// A call's length for CallTimer, as a stopwatch or in words.
 pub fn call_time(secs: u64, words: bool) -> String {
     let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
@@ -108,6 +124,15 @@ mod tests {
         assert_eq!(shown_names("nick-user", "Boss", "deadlyskull"), ("Boss".into(), Some("deadlyskull".into())));
         assert_eq!(shown_names("user", "Boss", "deadlyskull"), ("deadlyskull".into(), None));
         assert_eq!(shown_names("user-nick", "Deadlyskull", "deadlyskull"), ("Deadlyskull".into(), None), "the same name shows once");
+    }
+
+    #[test]
+    fn who_is_watching_is_on_with_its_panel() {
+        let meta = WhosWatching.meta();
+        assert_eq!(meta.id, WHOS_WATCHING_ID);
+        assert_eq!(meta.vencord_equivalent, Some("WhosWatching"));
+        assert!(!meta.default_enabled);
+        assert!(crate::PluginSettings::new(WhosWatching.settings(), Default::default()).bool("showPanel"));
     }
 
     #[test]

@@ -36,6 +36,11 @@ pub struct Cx<'a> {
     /// The logged-in user's id.
     pub me: Option<Id>,
     pub settings: &'a PluginSettings,
+    /// Custom emoji this account can't use in the channel a message or an
+    /// edit is going to, as the client's own emoji rules answer. Only
+    /// `before_send` and `before_edit` fill it in; every other hook sees
+    /// none.
+    pub locked_emoji: &'a [Id],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +66,18 @@ pub enum ActionOutcome {
     OpenUrl(String),
 }
 
+/// What Discord is told about you in a voice call: op 4's `self_mute`,
+/// `self_deaf` and `self_video` — what everyone else in the call sees.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnVoiceState {
+    /// Your microphone.
+    pub mute: bool,
+    /// Your headphones.
+    pub deaf: bool,
+    /// Your camera.
+    pub video: bool,
+}
+
 /// A Rencord plugin. Every hook has a no-op default, so a plugin only
 /// implements what it needs.
 pub trait Plugin: Send {
@@ -82,6 +99,14 @@ pub trait Plugin: Send {
     fn before_edit(&mut self, _cx: &Cx, _channel: Id, _content: &mut String) -> bool {
         true
     }
+
+    /// Called before every voice state update (op 4). `state` starts as your
+    /// real mic, headphone and camera state, and may be rewritten to change
+    /// what Discord is told.
+    /// The call itself keeps running as it was, so a plugin can show you
+    /// deafened while you hear everything (Vencord's FakeDeafen patches this
+    /// same payload).
+    fn before_voice_state(&mut self, _cx: &Cx, _state: &mut OwnVoiceState) {}
 
     /// A message arrived over the gateway.
     fn message_create(&mut self, _cx: &Cx, _msg: &mut Message) {}
@@ -163,8 +188,8 @@ pub struct Rencord {
 impl Entry {
     /// Run one of the plugin's hooks. A plugin that panics is disabled
     /// instead of taking the client down, and the hook gives `fallback`.
-    fn guarded<R>(&mut self, me: Option<Id>, fallback: R, f: impl FnOnce(&mut dyn Plugin, &Cx) -> R) -> R {
-        let cx = Cx { me, settings: &self.settings };
+    fn guarded<R>(&mut self, me: Option<Id>, locked_emoji: &[Id], fallback: R, f: impl FnOnce(&mut dyn Plugin, &Cx) -> R) -> R {
+        let cx = Cx { me, settings: &self.settings, locked_emoji };
         let plugin = self.plugin.as_mut();
         match catch_unwind(AssertUnwindSafe(|| f(plugin, &cx))) {
             Ok(r) => r,
@@ -208,7 +233,7 @@ impl Rencord {
         let mut r = Self { entries, path, me: None, theme: file.theme };
         let me = r.me;
         for e in r.entries.iter_mut().filter(|e| e.enabled) {
-            e.guarded(me, (), |p, cx| p.start(cx));
+            e.guarded(me, &[], (), |p, cx| p.start(cx));
         }
         r
     }
@@ -266,9 +291,9 @@ impl Rencord {
             e.crashed = None;
         }
         if enabled {
-            e.guarded(me, (), |p, cx| p.start(cx));
+            e.guarded(me, &[], (), |p, cx| p.start(cx));
         } else {
-            e.guarded(me, (), |p, cx| p.stop(cx));
+            e.guarded(me, &[], (), |p, cx| p.stop(cx));
         }
         self.save();
     }
@@ -282,33 +307,46 @@ impl Rencord {
 
     /// Run `f` for every enabled plugin, isolating panics: a crashing plugin
     /// is disabled instead of taking the client down.
-    fn each(&mut self, mut f: impl FnMut(&mut dyn Plugin, &Cx) -> bool) -> bool {
+    fn each(&mut self, locked_emoji: &[Id], mut f: impl FnMut(&mut dyn Plugin, &Cx) -> bool) -> bool {
         let me = self.me;
         for e in self.entries.iter_mut().filter(|e| e.enabled) {
-            if !e.guarded(me, true, &mut f) {
+            if !e.guarded(me, locked_emoji, true, &mut f) {
                 return false;
             }
         }
         true
     }
 
-    pub fn before_send(&mut self, msg: &mut OutgoingMessage) -> bool {
-        self.each(|p, cx| p.before_send(cx, msg))
+    /// `locked_emoji`: the custom emoji in the message this account can't
+    /// use in its channel (see [`Cx::locked_emoji`]).
+    pub fn before_send(&mut self, msg: &mut OutgoingMessage, locked_emoji: &[Id]) -> bool {
+        self.each(locked_emoji, |p, cx| p.before_send(cx, msg))
     }
 
-    pub fn before_edit(&mut self, channel: Id, content: &mut String) -> bool {
-        self.each(|p, cx| p.before_edit(cx, channel, content))
+    /// `locked_emoji`: the custom emoji in the new content this account
+    /// can't use in the channel (see [`Cx::locked_emoji`]).
+    pub fn before_edit(&mut self, channel: Id, content: &mut String, locked_emoji: &[Id]) -> bool {
+        self.each(locked_emoji, |p, cx| p.before_edit(cx, channel, content))
+    }
+
+    /// `state` starts as your real mic, headphone and camera state and is
+    /// what the gateway will be told (see [`Plugin::before_voice_state`]).
+    pub fn before_voice_state(&mut self, state: &mut OwnVoiceState) {
+        self.each(&[], |p, cx| {
+            p.before_voice_state(cx, state);
+            true
+        });
     }
 
     pub fn message_create(&mut self, msg: &mut Message) {
-        self.each(|p, cx| {
+        self.each(&[], |p, cx| {
             p.message_create(cx, msg);
             true
         });
     }
 
     pub fn message_update(&mut self, old: &Message, new: &mut Message) {
-        self.each(|p, cx| {
+        self.each(&[], |p, cx| {
             p.message_update(cx, old, new);
             true
         });
@@ -317,7 +355,7 @@ impl Rencord {
     /// `Keep` if any plugin wants to keep the message.
     pub fn message_delete(&mut self, msg: &mut Message) -> DeleteAction {
         let mut action = DeleteAction::Remove;
-        self.each(|p, cx| {
+        self.each(&[], |p, cx| {
             if p.message_delete(cx, msg) == DeleteAction::Keep {
                 action = DeleteAction::Keep;
             }
@@ -327,12 +365,12 @@ impl Rencord {
     }
 
     pub fn typing(&mut self, channel: Id) -> bool {
-        self.each(|p, cx| p.typing(cx, channel))
+        self.each(&[], |p, cx| p.typing(cx, channel))
     }
 
     /// Whether a new reply to `author` starts with its ping on.
     pub fn reply_mention(&mut self, channel: Id, author: Id) -> bool {
-        self.each(|p, cx| p.reply_mention(cx, channel, author))
+        self.each(&[], |p, cx| p.reply_mention(cx, channel, author))
     }
 
     /// (plugin index, action) pairs for a message's context menu.
@@ -343,7 +381,7 @@ impl Rencord {
             .enumerate()
             .filter(|(_, e)| e.enabled)
             .flat_map(|(i, e)| {
-                let cx = Cx { me, settings: &e.settings };
+                let cx = Cx { me, settings: &e.settings, locked_emoji: &[] };
                 // (A menu is drawn from `&self`: a plugin that panics here
                 // just offers nothing, and is disabled by its next hook.)
                 catch_unwind(AssertUnwindSafe(|| e.plugin.message_actions(&cx, msg)))
@@ -357,7 +395,7 @@ impl Rencord {
     pub fn run_message_action(&mut self, index: usize, action: &str, msg: &mut Message) -> ActionOutcome {
         let me = self.me;
         match self.entries.get_mut(index) {
-            Some(e) if e.enabled => e.guarded(me, ActionOutcome::Nothing, |p, cx| p.run_message_action(cx, action, msg)),
+            Some(e) if e.enabled => e.guarded(me, &[], ActionOutcome::Nothing, |p, cx| p.run_message_action(cx, action, msg)),
             _ => ActionOutcome::Nothing,
         }
     }

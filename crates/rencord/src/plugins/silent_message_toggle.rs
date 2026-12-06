@@ -37,7 +37,7 @@ mod tests {
     #[test]
     fn messages_go_out_silently() {
         let settings = PluginSettings::default();
-        let cx = Cx { me: None, settings: &settings };
+        let cx = Cx { me: None, settings: &settings, locked_emoji: &[] };
         let mut msg = OutgoingMessage { content: "hi".into(), flags: 4, ..Default::default() };
         assert!(SilentMessageToggle.before_send(&cx, &mut msg));
         assert_eq!(msg.flags, 4 | SUPPRESS_NOTIFICATIONS, "other flags stay");

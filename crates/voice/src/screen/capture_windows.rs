@@ -5,11 +5,12 @@
 //
 // RustCord changes: RustCord's source list (cloaked and desktop windows skipped), frame
 // buffers recycled from the encoder, one-frame thumbnails, a failed system-audio loopback
-// no longer ends the share, the pointer is drawn into frames instead of by Windows.
+// no longer ends the share, the pointer is drawn into frames instead of by Windows, and a timer
+// redraws it over a still scene (an open game inventory), where Windows sends no new frame.
 //! Windows Graphics Capture of one monitor or window (via `windows-capture`).
 use super::{AudioChunk, NativeSource, RawFrame, Settings, SourceId};
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{Receiver, SyncSender},
 };
@@ -169,10 +170,42 @@ fn find_window(id: u64) -> Result<Window, &'static str> {
         .ok_or("Selected window is no longer available")
 }
 
+/// State shared with the pointer ticker. Windows Graphics Capture sends no frame for
+/// pointer-only movement when the pointer is excluded, so a timer redraws the pointer over the
+/// last captured frame while the scene is otherwise still.
+struct Shared {
+    frames: SyncSender<RawFrame>,
+    /// Buffers the encoder no longer needs, reused instead of allocating per frame.
+    recycle: Option<Arc<Mutex<Receiver<Vec<u8>>>>>,
+    stop: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+    /// The latest frame without the pointer.
+    base: Mutex<Option<RawFrame>>,
+    /// The pointer state drawn on the last frame sent.
+    drawn: Mutex<Option<(i32, i32, isize)>>,
+    /// When a real captured frame last arrived; the ticker stands aside while frames flow.
+    last_frame: Mutex<Option<Instant>>,
+    /// Set when the capture is dropped, so the ticker does not outlive it.
+    ticker_stop: AtomicBool,
+}
+
+impl Shared {
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn recycled(&self) -> Vec<u8> {
+        self.recycle
+            .as_ref()
+            .and_then(|recycle| Self::lock(recycle).try_recv().ok())
+            .unwrap_or_default()
+    }
+}
+
 struct Flags {
     frames: SyncSender<RawFrame>,
     /// Buffers the encoder no longer needs, reused instead of allocating per frame.
-    recycle: Option<Receiver<Vec<u8>>>,
+    recycle: Option<Arc<Mutex<Receiver<Vec<u8>>>>>,
     stop: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
     next_frame: Instant,
@@ -181,6 +214,8 @@ struct Flags {
     once: bool,
     /// Draws the mouse pointer into frames, where Windows does not.
     pointer: Option<cursor::Pointer>,
+    /// Present while the pointer is drawn manually; the timer updates static frames.
+    shared: Option<Arc<Shared>>,
 }
 
 struct Handler(Flags);
@@ -209,6 +244,9 @@ impl GraphicsCaptureApiHandler for Handler {
             return Ok(());
         }
         self.0.next_frame = (self.0.next_frame + self.0.interval).max(now + self.0.interval / 2);
+        if let Some(shared) = &self.0.shared {
+            *Shared::lock(&shared.last_frame) = Some(now);
+        }
         let (width, height) = (frame.width(), frame.height());
         let Some(row_bytes) = (width as usize).checked_mul(4) else {
             self.0.stop.store(true, Ordering::Release);
@@ -248,18 +286,50 @@ impl GraphicsCaptureApiHandler for Handler {
             self.0.stop.store(true, Ordering::Release);
             return Err("Captured frame buffer is incomplete");
         }
-        let mut data = self
-            .0
-            .recycle
-            .as_ref()
-            .and_then(|recycle| recycle.try_recv().ok())
-            .unwrap_or_default();
+        // A frame without the pointer is kept for the timer, so pointer-only movement can be
+        // redrawn over it while Windows sends no new frames.
+        let shared = self.0.shared.clone();
+        let mut data = match &shared {
+            Some(shared) => match Shared::lock(&shared.base).take() {
+                Some(base)
+                    if base.width == width && base.height == height && base.stride == row_bytes =>
+                {
+                    base.data
+                }
+                _ => shared.recycled(),
+            },
+            None => self
+                .0
+                .recycle
+                .as_ref()
+                .and_then(|recycle| Shared::lock(recycle).try_recv().ok())
+                .unwrap_or_default(),
+        };
         data.clear();
         data.reserve_exact(data_len);
         for row in source[..source_len].chunks_exact(stride) {
             data.extend_from_slice(&row[..row_bytes]);
         }
-        if let Some(pointer) = &mut self.0.pointer {
+        if let Some(shared) = &shared {
+            let mut out = shared.recycled();
+            out.clear();
+            out.reserve_exact(data.len());
+            out.extend_from_slice(&data);
+            let signature = if let Some(pointer) = &mut self.0.pointer {
+                pointer.draw(&mut out, width, height);
+                pointer.signature()
+            } else {
+                None
+            };
+            *Shared::lock(&shared.drawn) = signature;
+            *Shared::lock(&shared.base) = Some(RawFrame {
+                width,
+                height,
+                stride: row_bytes,
+                data,
+            });
+            data = out;
+        } else if let Some(pointer) = &mut self.0.pointer {
             pointer.draw(&mut data, width, height);
         }
         if self
@@ -290,6 +360,8 @@ impl GraphicsCaptureApiHandler for Handler {
 pub(crate) struct Capture {
     control: Option<CaptureControl<Handler, &'static str>>,
     audio: Option<audio::Audio>,
+    /// The pointer ticker's state, if this capture draws the pointer itself.
+    shared: Option<Arc<Shared>>,
 }
 
 /// What one capture session needs besides its settings.
@@ -330,15 +402,16 @@ impl Capture {
         } = outputs;
         let flags = Flags {
             frames,
-            recycle: Some(recycle),
+            recycle: Some(Arc::new(Mutex::new(recycle))),
             stop,
             pending,
             next_frame: Instant::now(),
             interval: Duration::from_secs_f64(1.0 / f64::from(settings.fps)),
             once: false,
             pointer: None,
+            shared: None,
         };
-        let control = match settings.source {
+        let (control, shared) = match settings.source {
             SourceId::Display(id) => start_item(find_monitor(id)?, settings.cursor, flags, &cancel),
             SourceId::Window(id) => start_item(find_window(id)?, settings.cursor, flags, &cancel),
             SourceId::Camera(_) => Err("A camera is not a screen source"),
@@ -349,6 +422,7 @@ impl Capture {
         Ok(Capture {
             control: Some(control),
             audio,
+            shared,
         })
     }
 }
@@ -390,12 +464,15 @@ impl Item for Window {
     }
 }
 
+/// The running capture and, when the pointer is drawn manually, its ticker's state.
+type Started = (CaptureControl<Handler, &'static str>, Option<Arc<Shared>>);
+
 fn start_item<T: Item>(
     item: T,
     cursor: bool,
     mut flags: Flags,
     cancel: &AtomicBool,
-) -> Result<CaptureControl<Handler, &'static str>, &'static str> {
+) -> Result<Started, &'static str> {
     let Some((width, height)) = item.dimensions() else {
         return Err("Selected source dimensions are unavailable");
     };
@@ -423,6 +500,20 @@ fn start_item<T: Item>(
         } else {
             MinimumUpdateIntervalSettings::Default
         };
+    if flags.pointer.is_some() {
+        flags.shared = Some(Arc::new(Shared {
+            frames: flags.frames.clone(),
+            recycle: flags.recycle.clone(),
+            stop: flags.stop.clone(),
+            pending: flags.pending.clone(),
+            base: Mutex::new(None),
+            drawn: Mutex::new(None),
+            last_frame: Mutex::new(None),
+            ticker_stop: AtomicBool::new(false),
+        }));
+    }
+    let interval = flags.interval;
+    let shared = flags.shared.clone();
     let native = NativeSettings::new(
         item,
         cursor,
@@ -438,7 +529,113 @@ fn start_item<T: Item>(
         ColorFormat::Bgra8,
         flags,
     );
-    Handler::start_free_threaded(native).map_err(|error| start_failure(&error))
+    let control = Handler::start_free_threaded(native).map_err(|error| start_failure(&error))?;
+    if let Some(ticker) = &shared {
+        spawn_pointer_ticker(ticker.clone(), item.pointer_target(), interval);
+    }
+    Ok((control, shared))
+}
+
+/// How often pointer movement is looked for: as fast as the share, between 30 and 60 Hz.
+const POINTER_TICK_FAST: Duration = Duration::from_millis(16);
+const POINTER_TICK_SLOW: Duration = Duration::from_millis(33);
+
+/// Redraws the pointer over the last frame while no new frame is captured.
+///
+/// Windows Graphics Capture delivers frames for scene changes only when the pointer is not
+/// captured by Windows; a game with a still scene (an open inventory, for example) would keep
+/// the previous frame and the pointer would not move. The timer redraws it whenever the
+/// pointer moves, changes shape, appears or disappears.
+fn spawn_pointer_ticker(shared: Arc<Shared>, target: cursor::Target, interval: Duration) {
+    let tick = interval.clamp(POINTER_TICK_FAST, POINTER_TICK_SLOW);
+    let kind = match target {
+        cursor::Target::Display(_) => "display",
+        cursor::Target::Window(_) => "window",
+    };
+    log::info!("screen pointer: drawing the pointer over still {kind} frames every {tick:?}");
+    let spawned = std::thread::Builder::new()
+        .name("rustcord-pointer".into())
+        .spawn(move || {
+            let mut pointer = cursor::Pointer::new(target);
+            let stopped = || {
+                shared.stop.load(Ordering::Acquire)
+                    || shared.ticker_stop.load(Ordering::Acquire)
+            };
+            // The pointer's visibility and shape, for one line in the log when it changes.
+            let mut reported: Option<(bool, isize)> = None;
+            let mut refreshed = 0u32;
+            while !stopped() {
+                std::thread::sleep(tick);
+                if stopped() {
+                    break;
+                }
+                // While the scene keeps producing frames the handler redraws the pointer
+                // itself; only a still scene needs the timer.
+                if Shared::lock(&shared.last_frame).is_some_and(|at| at.elapsed() < tick) {
+                    continue;
+                }
+                let signature = pointer.signature();
+                let state = (signature.is_some(), signature.map_or(0, |it| it.2));
+                if reported != Some(state) {
+                    reported = Some(state);
+                    match signature {
+                        Some((x, y, _)) => {
+                            log::info!("screen pointer: showing over the shared source at {x},{y}")
+                        }
+                        None => log::info!("screen pointer: hidden over the shared source"),
+                    }
+                }
+                if signature == *Shared::lock(&shared.drawn) {
+                    continue;
+                }
+                if shared.pending.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                let mut data = shared.recycled();
+                let mut size = None;
+                {
+                    let base = Shared::lock(&shared.base);
+                    if let Some(base) = base.as_ref() {
+                        data.clear();
+                        data.reserve_exact(base.data.len());
+                        data.extend_from_slice(&base.data);
+                        size = Some((base.width, base.height, base.stride));
+                    }
+                }
+                let Some((width, height, stride)) = size else {
+                    shared.pending.store(false, Ordering::Release);
+                    continue;
+                };
+                // The signature is None while the pointer is hidden: sending the frame
+                // without it removes a pointer that was drawn earlier.
+                if signature.is_some() {
+                    pointer.draw(&mut data, width, height);
+                }
+                if shared
+                    .frames
+                    .try_send(RawFrame {
+                        width,
+                        height,
+                        stride,
+                        data,
+                    })
+                    .is_ok()
+                {
+                    *Shared::lock(&shared.drawn) = signature;
+                    refreshed = refreshed.saturating_add(1);
+                    // The first refreshes prove the timer reached the encoder; the rest are
+                    // counted by the Go Live statistics.
+                    if refreshed <= 3 {
+                        log::info!("screen pointer: refreshed a still frame ({refreshed})");
+                    }
+                } else {
+                    shared.pending.store(false, Ordering::Release);
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        log::error!("screen pointer: timer failed to start: {error}");
+    }
 }
 
 /// One still of a source: its first captured frame, within half a second.
@@ -454,9 +651,10 @@ pub(crate) fn thumbnail(id: SourceId) -> Option<RawFrame> {
         interval: Duration::from_millis(1),
         once: true,
         pointer: None,
+        shared: None,
     };
     let cancel = AtomicBool::new(false);
-    let control = match id {
+    let (control, _) = match id {
         SourceId::Display(id) => start_item(find_monitor(id).ok()?, false, flags, &cancel),
         SourceId::Window(id) => start_item(find_window(id).ok()?, false, flags, &cancel),
         SourceId::Camera(_) => return None,
@@ -470,6 +668,9 @@ pub(crate) fn thumbnail(id: SourceId) -> Option<RawFrame> {
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        if let Some(shared) = &self.shared {
+            shared.ticker_stop.store(true, Ordering::Release);
+        }
         self.audio.take();
         if let Some(control) = self.control.take() {
             let _ = control.stop();

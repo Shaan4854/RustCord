@@ -78,6 +78,7 @@ enum Act {
     InputVolume(f32, bool),
     OutputVolume(f32, bool),
     ToggleDeafen,
+    FakeDeafen(bool),
     ListenToMic,
     Sensitivity(f32, bool),
     Settings,
@@ -362,7 +363,9 @@ impl RustCord {
         let sens = self.voice_ui.prefs.input_sensitivity.clamp(-70.0, 0.0);
         let mut in_vol = self.voice_ui.prefs.input_volume;
         let mut out_vol = self.voice_ui.prefs.output_volume;
-        let deaf = self.self_deaf;
+        let deaf = self.shown_self_deaf();
+        // Rencord's FakeDeafen, when its plugin is on (none: no menu entry).
+        let fake_deafen = self.rencord.enabled(rencord::plugins::fake_deafen::ID).map(|e| e.settings.bool("fake"));
         let show_non_video = self.voice_ui.prefs.show_non_video;
         let call_channel = self.voice.as_ref().map(|v| v.channel);
         let can_invite = call_channel
@@ -592,6 +595,13 @@ impl RustCord {
                                 if check_row(ui, &t, "Deafen", deaf).clicked() {
                                     acts.push(Act::ToggleDeafen);
                                 }
+                                // Rencord's FakeDeafen, where Vencord's right-click
+                                // menu on its panel button has it.
+                                if let Some(fake) = fake_deafen {
+                                    if check_row(ui, &t, "Fake Deafen", fake).clicked() {
+                                        acts.push(Act::FakeDeafen(!fake));
+                                    }
+                                }
                             }
                             let (can_mute, can_deafen, can_move) = mod_perms;
                             if can_mute || can_deafen || can_move || is_me {
@@ -721,6 +731,7 @@ impl RustCord {
                     }
                 }
                 Act::ToggleDeafen => self.toggle_self_deaf(),
+                Act::FakeDeafen(on) => self.set_fake_deafen(on),
                 Act::ListenToMic => {
                     self.voice_ui.prefs.listen_to_mic = !self.voice_ui.prefs.listen_to_mic;
                     self.voice_ui.changed();

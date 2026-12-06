@@ -1513,15 +1513,19 @@ impl RustCord {
         // (The minute: rankings age with the clock.)
         let minute = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 60);
         let used = (frecency.map(|f| f.version), self.compose.emoji_pending.len(), top.len(), minute);
-        let sig = signature((&q, first, rules, self.store.guilds.len(), self.store.guild_order.len(), total, &self.frequent, tone, reacting, used));
+        // FakeNitro offers every server emoji; the ones this channel won't
+        // take go out as links.
+        let bypass = self.fake_nitro_emoji();
+        let sig = signature((&q, first, rules, self.store.guilds.len(), self.store.guild_order.len(), total, &self.frequent, tone, reacting, used, bypass));
         cached(&self.ctx, "emoji", sig, || {
             let mut sections = Vec::new();
+            let access = |gid: Id, animated: bool, managed: bool| if bypass { EmojiAccess::Usable } else { rules.access(gid, animated, managed) };
             if q.is_empty() {
                 // Server emoji by ID, wherever you share a server with them.
                 let custom = |id: Id| -> Option<EmojiItem> {
                     self.store.guilds.iter().find_map(|(gid, g)| {
                         let e = g.guild.emojis.iter().find(|e| e.id == Some(id) && e.available != Some(false))?;
-                        let locked = match rules.access(*gid, e.animated, e.managed) {
+                        let locked = match access(*gid, e.animated, e.managed) {
                             EmojiAccess::Usable => false,
                             EmojiAccess::Locked => true,
                             EmojiAccess::Hidden => return None,
@@ -1579,7 +1583,7 @@ impl RustCord {
                     .filter(|e| e.available != Some(false))
                     .filter_map(|e| {
                         let (id, name) = (e.id?, e.name.as_ref()?);
-                        let locked = match rules.access(gid, e.animated, e.managed) {
+                        let locked = match access(gid, e.animated, e.managed) {
                             EmojiAccess::Usable => false,
                             EmojiAccess::Locked => true,
                             EmojiAccess::Hidden => return None,

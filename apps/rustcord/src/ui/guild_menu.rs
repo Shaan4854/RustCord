@@ -48,6 +48,9 @@ const RAID_KINDS: [(&str, &str); 5] = [
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum GuildAct {
     MarkRead,
+    /// Re-sync this server's member list with Discord (RustCord's own; the
+    /// statuses themselves already update live).
+    Refresh,
     Invite,
     /// Mute for this many seconds (-1: until unmuted).
     Mute(i64),
@@ -172,7 +175,9 @@ impl RustCord {
         let muted = self.store.muted_guilds.contains(&g);
         let mut rows = Vec::new();
 
-        rows.push(Row::Item { glyph: None, label: "Mark as Read".into(), sub: None, act: GuildAct::MarkRead, danger: false, enabled: self.store.guild_unread(g) });
+        // A muted server can have pings but no unread channel dot.
+        rows.push(Row::Item { glyph: None, label: "Mark as Read".into(), sub: None, act: GuildAct::MarkRead, danger: false, enabled: self.store.guild_unread(g) || self.store.guild_mentions(g) > 0 });
+        rows.push(item(None, "Refresh", GuildAct::Refresh));
         rows.push(Row::Sep);
         if has(permissions::CREATE_INSTANT_INVITE) {
             rows.push(item(None, "Invite to Server", GuildAct::Invite));
@@ -246,6 +251,7 @@ impl RustCord {
         let notify = self.store.guild_notify.get(&g).cloned().unwrap_or_default();
         match act {
             GuildAct::MarkRead => self.mark_guild_read(g),
+            GuildAct::Refresh => self.refresh_guild(g),
             GuildAct::Invite => {
                 let ch = self
                     .current_channel
@@ -378,6 +384,7 @@ impl RustCord {
 
     /// Mark as Read for several servers at once (Rencord's Read All): their
     /// channels go in one list, so it takes as few requests as one server.
+    /// Channels with pings but no unread dot (muted ones) are acked too.
     pub fn mark_guilds_read(&mut self, guilds: &[Id]) {
         let ids: Vec<Id> = self
             .store

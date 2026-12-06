@@ -372,6 +372,9 @@ impl RustCord {
                 Action::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             }
         }
+        if signed_in {
+            self.fake_deafen_hotkey(ctx);
+        }
         if self.zoom_unsaved.is_some() {
             ctx.request_repaint_after(ZOOM_SAVE_DELAY);
         }

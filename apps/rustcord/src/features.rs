@@ -778,6 +778,221 @@ impl RustCord {
             .unwrap_or(EmojiAccess::Locked)
     }
 
+    /// Whether this account can use the server emoji `id` in `channel` —
+    /// always yes with Rencord's FakeNitro bypass on, since it sends the ones
+    /// this channel won't take as links.
+    pub fn emoji_access(&self, id: Id, channel: Option<Id>) -> EmojiAccess {
+        if self.fake_nitro_emoji() {
+            return EmojiAccess::Usable;
+        }
+        self.custom_emoji_access(id, channel)
+    }
+
+    /// Whether FakeNitro is on and sending emoji this account can't use: the
+    /// picker, `:name:` shortcodes and `:query` suggestions offer them, and
+    /// `before_send` turns them into links.
+    pub fn fake_nitro_emoji(&self) -> bool {
+        self.rencord
+            .enabled(rencord::plugins::fake_nitro::ID)
+            .is_some_and(|e| e.settings.bool("enableEmojiBypass"))
+    }
+
+    /// Rencord's BetterFolders setting `key`; false when the plugin is off.
+    pub fn better_folders_setting(&self, key: &str) -> bool {
+        self.rencord.enabled(rencord::plugins::better_folders::ID).is_some_and(|e| e.settings.bool(key))
+    }
+
+    /// Whether BetterFolders moves an open folder's servers to their own
+    /// column beside the rail.
+    pub fn better_folders_sidebar(&self) -> bool {
+        self.better_folders_setting("sidebar")
+    }
+
+    /// Rencord's FakeDeafen: on, and its lie switched on.
+    pub fn fake_deafen_on(&self) -> bool {
+        self.rencord.enabled(rencord::plugins::fake_deafen::ID).is_some_and(|e| e.settings.bool("fake"))
+    }
+
+    /// Switch Rencord's FakeDeafen on or off (the client tells Discord about
+    /// it on the next frame, from `voice_tick`).
+    pub fn set_fake_deafen(&mut self, on: bool) {
+        let Some(idx) = self.rencord.entries().iter().position(|e| e.meta.id == rencord::plugins::fake_deafen::ID) else { return };
+        let was = self.rencord.entries().get(idx).is_some_and(|e| e.settings.bool("fake"));
+        self.rencord.set_setting(idx, "fake", rencord::SettingValue::Bool(on));
+        // In a call, the flip chimes like Discord's own deafen button (the
+        // fake makes your icon and theirs say the same thing as a real one).
+        if was == on || self.voice.is_none() {
+            return;
+        }
+        let deafen = self.rencord.enabled(rencord::plugins::fake_deafen::ID).is_some_and(|e| e.settings.bool("deafen"));
+        let cue = if !on {
+            crate::audio::Cue::Undeafen
+        } else if deafen {
+            crate::audio::Cue::Deafen
+        } else {
+            crate::audio::Cue::Mute
+        };
+        self.voice_cue(cue);
+    }
+
+    /// FakeDeafen's (mute, deafen) while it is on: the same substitution the
+    /// plugin sends to Discord, so your own icons say what everyone else sees
+    /// (Vencord patches the client's store the same way).
+    fn fake_deafen_state(&self) -> Option<(bool, bool)> {
+        let e = self.rencord.enabled(rencord::plugins::fake_deafen::ID)?;
+        e.settings.bool("fake").then(|| (e.settings.bool("mute"), e.settings.bool("deafen")))
+    }
+
+    /// What your own microphone icon shows: the fake while FakeDeafen lies.
+    pub fn shown_self_mute(&self) -> bool {
+        match self.fake_deafen_state() {
+            Some((mute, _)) => mute,
+            None => self.self_mute || self.self_deaf,
+        }
+    }
+
+    /// What your own headphones icon shows: the fake while FakeDeafen lies.
+    pub fn shown_self_deaf(&self) -> bool {
+        match self.fake_deafen_state() {
+            Some((_, deaf)) => deaf,
+            None => self.self_deaf,
+        }
+    }
+
+    /// Rencord's FakeDeafen keybind, as Vencord has it: the chosen key (F9
+    /// unless changed) or the custom one, listened for anywhere. The key
+    /// event is taken, so a keybind that is a plain letter doesn't also type.
+    pub fn fake_deafen_hotkey(&mut self, ctx: &egui::Context) {
+        let Some(e) = self.rencord.enabled(rencord::plugins::fake_deafen::ID) else { return };
+        let keybind = rencord::plugins::fake_deafen::chosen_keybind(&e.settings);
+        let (ctrl, shift, alt, key) = rencord::plugins::fake_deafen::parse_keybind(&keybind);
+        let Some(key) = key_from_text(&key) else { return };
+        let mut fire = false;
+        ctx.input_mut(|i| {
+            i.events.retain(|ev| {
+                // Holding a key doesn't flip the fake over and over.
+                let egui::Event::Key { key: k, pressed: true, repeat: false, modifiers: m, .. } = ev else { return true };
+                if *k != key || (m.ctrl || m.command) != ctrl || m.shift != shift || m.alt != alt {
+                    return true;
+                }
+                fire = true;
+                false
+            });
+        });
+        if fire {
+            let on = e.settings.bool("fake");
+            self.set_fake_deafen(!on);
+        }
+    }
+
+    /// Rencord's WhosWatching: the plugin is on, its panel is asked for, and
+    /// your own stream is running in this call.
+    pub fn whos_watching_strip(&self, channel: Id) -> bool {
+        self.go_live.as_ref().is_some_and(|g| g.channel == channel)
+            && self
+                .rencord
+                .enabled(rencord::plugins::ui_plugins::WHOS_WATCHING_ID)
+                .is_some_and(|e| e.settings.bool("showPanel"))
+    }
+
+    /// Whether that column draws the folder's icon above its servers, with
+    /// `expanded` folders open.
+    pub fn better_folders_folder_icon(&self, expanded: usize) -> bool {
+        let Some(e) = self.rencord.enabled(rencord::plugins::better_folders::ID) else { return true };
+        rencord::plugins::better_folders::show_folder_icon(&e.settings.text("showFolderIcon"), expanded)
+    }
+
+    /// BetterFolders' `CHANNEL_SELECT`: picking a server in a folder can
+    /// open that folder (its servers switch to the column) or close it, and
+    /// picking one outside every folder can close them all.
+    pub fn better_folders_after_select(&mut self, guild: Option<Id>) {
+        let (close_all, force, close_server) = (
+            self.better_folders_setting("closeAllFolders"),
+            self.better_folders_setting("forceOpen"),
+            self.better_folders_setting("closeServerFolder"),
+        );
+        if !close_all && !force && !close_server {
+            return;
+        }
+        if self.better_folders_last_guild == guild {
+            return;
+        }
+        self.better_folders_last_guild = guild;
+        let folder = guild.and_then(|g| self.store.folders.iter().find(|f| f.guild_ids.contains(&g)).and_then(|f| f.id));
+        match folder {
+            Some(fid) => {
+                let open = self.expanded_folders.contains(&fid);
+                if force && !open {
+                    self.expanded_folders.insert(fid);
+                }
+                if close_server && open {
+                    self.expanded_folders.remove(&fid);
+                }
+            }
+            None if close_all => self.expanded_folders.clear(),
+            None => {}
+        }
+        crate::features::save_open_folders(self.config_dir.as_deref(), &self.expanded_folders);
+    }
+
+    /// The custom emoji ids in a message (`<:name:id>` and `<a:name:id>`,
+    /// escaped ones left out).
+    pub fn emoji_ids(text: &str) -> Vec<Id> {
+        let b = text.as_bytes();
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < b.len() {
+            if b[at] != b'<' || (at > 0 && b[at - 1] == b'\\') {
+                at += 1;
+                continue;
+            }
+            let mut i = at + 1;
+            if b.get(i) == Some(&b'a') {
+                i += 1;
+            }
+            if b.get(i) != Some(&b':') {
+                at += 1;
+                continue;
+            }
+            i += 1;
+            let name = i;
+            while i < b.len() && !matches!(b[i], b':' | b'>' | b'<') {
+                i += 1;
+            }
+            if b.get(i) != Some(&b':') || i == name {
+                at += 1;
+                continue;
+            }
+            i += 1;
+            let digits = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if b.get(i) != Some(&b'>') || i == digits {
+                at += 1;
+                continue;
+            }
+            if let Ok(id) = text[digits..i].parse::<u64>() {
+                out.push(Id(id));
+            }
+            at = i + 1;
+        }
+        out
+    }
+
+    /// The custom emoji in `text` this account can't use in `channel`, as
+    /// Discord's emoji rules answer (Vencord's `canUseEmote`). FakeNitro
+    /// turns them into links before the message goes out.
+    pub fn locked_emoji(&self, text: &str, channel: Id) -> Vec<Id> {
+        let mut locked: Vec<Id> = Vec::new();
+        for id in Self::emoji_ids(text) {
+            if !locked.contains(&id) && self.custom_emoji_access(id, Some(channel)) != EmojiAccess::Usable {
+                locked.push(id);
+            }
+        }
+        locked
+    }
+
     pub fn open_emoji_picker(&mut self, target: PickerTarget, pos: Pos2) {
         self.emoji_picker = Some(EmojiPicker {
             target,
@@ -794,7 +1009,7 @@ impl RustCord {
         // (The pickers don't offer these; a Nitro-locked emoji would reach
         // Discord as plain ":name:" text.)
         if let PickedEmoji::Custom { id, .. } = &picked {
-            if self.custom_emoji_access(*id, picker.target.channel(self.compose.poll.as_ref())) != EmojiAccess::Usable {
+            if self.emoji_access(*id, picker.target.channel(self.compose.poll.as_ref())) != EmojiAccess::Usable {
                 return;
             }
         }
@@ -861,6 +1076,7 @@ impl RustCord {
     /// text. Text inside `code` is left alone.
     pub fn expand_shortcodes(&self, text: &str, channel: Id) -> String {
         let rules = self.emoji_rules(Some(channel));
+        let bypass = self.fake_nitro_emoji();
         let mut guilds = self.store.guild_order.clone();
         if let Some(g) = rules.here {
             guilds.retain(|x| *x != g);
@@ -873,7 +1089,7 @@ impl RustCord {
                         e.name.as_deref() == Some(name)
                             && e.id.is_some()
                             && e.available != Some(false)
-                            && rules.access(*g, e.animated, e.managed) == EmojiAccess::Usable
+                            && (bypass || rules.access(*g, e.animated, e.managed) == EmojiAccess::Usable)
                     })
                 });
                 if let Some(e) = found {
@@ -1060,7 +1276,8 @@ impl RustCord {
         self.backend.send(Command::Send(message));
         if !f.note.trim().is_empty() {
             let mut note = OutgoingMessage { channel_id: target, content: f.note.trim().to_string(), nonce: nonce(), ..Default::default() };
-            if self.rencord.before_send(&mut note) {
+            let locked = self.locked_emoji(&note.content, target);
+            if self.rencord.before_send(&mut note, &locked) {
                 self.backend.send(Command::Send(note));
             }
         }
@@ -1567,10 +1784,32 @@ impl RustCord {
     }
 }
 
+/// The egui key for a Vencord keybind's last part: "f9" → F9, "d" → D,
+/// "escape" → Escape.
+fn key_from_text(key: &str) -> Option<egui::Key> {
+    egui::Key::from_name(key).or_else(|| {
+        let mut rest = key.chars();
+        let first = rest.next()?;
+        let name: String = first.to_uppercase().collect::<String>() + rest.as_str();
+        egui::Key::from_name(&name)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::merge_changed;
     use serde_json::json;
+
+    #[test]
+    fn vencord_keybinds_find_their_egui_keys() {
+        use eframe::egui::Key;
+        assert_eq!(super::key_from_text("f9"), Some(Key::F9));
+        assert_eq!(super::key_from_text("f12"), Some(Key::F12));
+        assert_eq!(super::key_from_text("d"), Some(Key::D));
+        assert_eq!(super::key_from_text("1"), Some(Key::Num1));
+        assert_eq!(super::key_from_text("escape"), Some(Key::Escape));
+        assert_eq!(super::key_from_text(""), None);
+    }
 
     #[test]
     fn typing_animation_keeps_keyboard_zoom() {
@@ -1599,6 +1838,23 @@ mod tests {
         let now = json!({ "zoom": 1.2, "sidebar_width": 340.0 });
         let disk = json!({ "zoom": 1.1, "sidebar_width": 312.0 });
         assert_eq!(merge_changed(Some(disk), Some(&seen), &now), json!({ "zoom": 1.1, "sidebar_width": 340.0 }));
+    }
+
+    #[test]
+    fn emoji_tokens_are_found_in_every_shape() {
+        let ids = |t: &str| super::RustCord::emoji_ids(t).iter().map(|i| i.0).collect::<Vec<_>>();
+        assert_eq!(ids("<:cat:123>"), vec![123]);
+        assert_eq!(ids("<a:party:9>"), vec![9]);
+        assert_eq!(ids("look <:cat:123> and <a:party:9>!"), vec![123, 9]);
+        assert_eq!(ids("no emoji"), Vec::<u64>::new());
+        // Escaped, or not a token at all.
+        assert_eq!(ids(r"\<:cat:123>"), Vec::<u64>::new());
+        assert_eq!(ids("<:cat:>"), Vec::<u64>::new(), "no id");
+        assert_eq!(ids("<::123>"), Vec::<u64>::new(), "no name");
+        assert_eq!(ids("<:cat:123"), Vec::<u64>::new(), "unclosed");
+        assert_eq!(ids("<:cat:12x3>"), Vec::<u64>::new(), "not a number");
+        // Around other text, including multi-byte characters.
+        assert_eq!(ids("héllo <:cat:123> 🌈 <:dog:456>"), vec![123, 456]);
     }
 
     #[test]

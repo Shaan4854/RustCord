@@ -253,10 +253,13 @@ impl RustCord {
             }
         };
         let here = rules.here;
+        let bypass = self.fake_nitro_emoji();
         let mut hits: Vec<((u8, u8), Entry)> = Vec::new();
         for gid in here.iter().chain(self.store.guild_order.iter().filter(|g| Some(**g) != here)) {
             let Some(g) = self.store.guilds.get(gid) else { continue };
-            let usable = |e: &&discord::model::GuildEmoji| rules.access(*gid, e.animated, e.managed) == crate::features::EmojiAccess::Usable;
+            let usable = |e: &&discord::model::GuildEmoji| {
+                bypass || rules.access(*gid, e.animated, e.managed) == crate::features::EmojiAccess::Usable
+            };
             for e in g.guild.emojis.iter().filter(|e| e.available != Some(false)).filter(usable) {
                 let (Some(id), Some(name)) = (e.id, e.name.as_ref()) else { continue };
                 let Some(r) = rank(&name.to_lowercase()) else { continue };

@@ -192,13 +192,13 @@ mod tests {
     #[test]
     fn before_send_respects_the_setting() {
         let on = settings(true);
-        let cx_on = Cx { me: None, settings: &on };
+        let cx_on = Cx { me: None, settings: &on, locked_emoji: &[] };
         let mut m = out("`12:00`");
         assert!(SendTimestamps.before_send(&cx_on, &mut m));
         assert!(m.content.starts_with("<t:"));
 
         let off = settings(false);
-        let cx_off = Cx { me: None, settings: &off };
+        let cx_off = Cx { me: None, settings: &off, locked_emoji: &[] };
         let mut m2 = out("`12:00`");
         assert!(SendTimestamps.before_send(&cx_off, &mut m2));
         assert_eq!(m2.content, "`12:00`");
@@ -215,11 +215,11 @@ mod tests {
         assert!(!r.entries()[idx].enabled);
 
         let mut m = out("`12:00`");
-        assert!(r.before_send(&mut m));
+        assert!(r.before_send(&mut m, &[]));
         assert_eq!(m.content, "`12:00`");
 
         r.set_enabled(idx, true);
-        assert!(r.before_send(&mut m));
+        assert!(r.before_send(&mut m, &[]));
         assert!(m.content.starts_with("<t:"));
     }
 }

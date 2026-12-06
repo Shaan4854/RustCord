@@ -81,7 +81,7 @@ mod tests {
         let mut values = std::collections::BTreeMap::new();
         values.insert("method".to_string(), SettingValue::Text(method.into()));
         let settings = PluginSettings::new(AnonymiseFileNames.settings(), values);
-        let cx = Cx { me: None, settings: &settings };
+        let cx = Cx { me: None, settings: &settings, locked_emoji: &[] };
         let mut msg = OutgoingMessage {
             uploads: names.iter().map(|n| Upload { filename: n.to_string(), data: UploadData::Memory(std::sync::Arc::from(&b"x"[..])) }).collect(),
             ..Default::default()

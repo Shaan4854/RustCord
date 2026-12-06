@@ -19,6 +19,8 @@ const MAX_TILE_W: f32 = 880.0;
 /// Below this the grid scrolls instead of shrinking further.
 const MIN_TILE_W: f32 = 200.0;
 const TILE_GAP: f32 = 12.0;
+/// The strip under the stage for WhosWatching's spectators.
+const SPECTATORS_H: f32 = 48.0;
 /// Tile colours for people without a profile colour: deep, calm tones that
 /// keep white text readable (picked by user ID, so they stay put).
 const TILE_COLORS: [u32; 8] = [0x3d4f9f, 0x2e7470, 0x6d3f86, 0x8a5130, 0x2f6497, 0x5d6e2e, 0x96405f, 0x4b5470];
@@ -304,7 +306,7 @@ impl RustCord {
                 // Animated banners stay still here: a call can run for hours.
                 let banner = profile.and_then(|p| p.banner_url()).map(|u| u.replace(".gif", ".png"));
                 let flags = self.store.voice_flags.get(&id).copied().unwrap_or_default();
-                let (muted, deafened) = if Some(id) == me { (self.self_mute || self.self_deaf, self.self_deaf) } else { (flags.muted, flags.deafened) };
+                let (muted, deafened) = if Some(id) == me { (self.shown_self_mute(), self.shown_self_deaf()) } else { (flags.muted, flags.deafened) };
                 let me_tile = Some(id) == me;
                 let streaming = !ringing && if me_tile { self.go_live.as_ref().is_some_and(|g| g.channel == channel) } else { flags.streaming };
                 let speaking = !ringing && self.is_speaking(id);
@@ -367,7 +369,9 @@ impl RustCord {
         let alone = tiles.len() <= 1;
         // Room under a lone tile for "Invite to Voice".
         let below = if alone && can_invite { 64.0 } else { 0.0 };
-        let grid = area.with_max_y(area.bottom() - below);
+        // WhosWatching: room under the stage for who is watching your stream.
+        let spectators = if self.whos_watching_strip(channel) { SPECTATORS_H } else { 0.0 };
+        let grid = area.with_max_y(area.bottom() - below - spectators);
         let n = tiles.len().max(1);
         let (cols, size) = tile_grid(n, grid.size(), TILE_GAP);
         let mut clicked: Option<(usize, egui::Pos2)> = None;
@@ -376,7 +380,7 @@ impl RustCord {
         if size.x >= MIN_TILE_W {
             let rows = n.div_ceil(cols);
             let total_h = rows as f32 * size.y + (rows - 1) as f32 * TILE_GAP;
-            let top = area.center().y - (total_h + below) / 2.0;
+            let top = grid.center().y - (total_h + below) / 2.0;
             grid_bottom = top + total_h;
             for (i, tile) in tiles.iter().enumerate() {
                 let (row, col) = (i / cols, i % cols);
@@ -395,7 +399,7 @@ impl RustCord {
             // Many people: fixed-size tiles that scroll.
             let size = vec2(MIN_TILE_W, MIN_TILE_W * 9.0 / 16.0);
             let cols = (((area.width() + TILE_GAP) / (size.x + TILE_GAP)).floor() as usize).max(1);
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(grid));
             egui::ScrollArea::vertical().id_salt("call_tiles").auto_shrink([false, false]).show(&mut child, |ui| {
                 let rows = n.div_ceil(cols);
                 let row_w = cols as f32 * size.x + (cols - 1) as f32 * TILE_GAP;
@@ -426,6 +430,10 @@ impl RustCord {
                 self.open_profile(user, gid, at + vec2(12.0, -60.0));
             }
         }
+        if spectators > 0.0 {
+            let strip = Rect::from_min_max(pos2(area.left(), area.bottom() - spectators), pos2(area.right(), area.bottom()));
+            self.spectators_panel(ui, t, strip, gid);
+        }
         if alone && can_invite {
             let b = Rect::from_center_size(pos2(area.center().x, grid_bottom + 20.0 + 16.0), vec2(168.0, 40.0));
             let r = ui.interact(b, egui::Id::new("call_invite"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
@@ -435,6 +443,59 @@ impl RustCord {
             return r.clicked();
         }
         false
+    }
+
+    /// WhosWatching: "SPECTATORS (2)" and the faces of the people watching
+    /// your stream, under the stage (Vencord's panel under the screenshare).
+    fn spectators_panel(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, gid: Option<Id>) {
+        let me = self.store.me.as_ref().map(|u| u.id);
+        let viewers: Vec<Id> = self
+            .go_live
+            .as_ref()
+            .map(|g| g.viewers.iter().copied().filter(|id| Some(*id) != me).collect())
+            .unwrap_or_default();
+        let cy = rect.center().y;
+        let bold = FontId::new(11.0, egui::FontFamily::Name(crate::style::BOLD.into()));
+        let heading = format!("SPECTATORS ({})", viewers.len());
+        let width = ui.painter().layout_no_wrap(heading.clone(), bold.clone(), t.text_muted).size().x;
+        ui.painter().text(pos2(rect.left() + 8.0, cy), Align2::LEFT_CENTER, &heading, bold, t.text_muted);
+        let mut x = rect.left() + 8.0 + width + 14.0;
+        if viewers.is_empty() {
+            ui.painter().text(pos2(x, cy), Align2::LEFT_CENTER, "No spectators", FontId::proportional(13.0), t.text_muted);
+            return;
+        }
+        // Twelve faces at most, as Discord's user summary; the rest is "+N".
+        let (mut shown, mut missing) = (0usize, 0usize);
+        let mut click: Option<(User, egui::Pos2)> = None;
+        for uid in &viewers {
+            let Some(user) = self.store.users.get(uid).cloned() else {
+                missing += 1;
+                continue;
+            };
+            if shown == 12 {
+                missing += 1;
+                continue;
+            }
+            let r = Rect::from_center_size(pos2(x + 14.0, cy), vec2(28.0, 28.0));
+            let name = self.store.nick_in(gid, None, *uid).unwrap_or_else(|| user.display_name().to_string());
+            paint_avatar(ui, r, Some(user.avatar_or_default(64)), &name);
+            let resp = ui
+                .interact(r, egui::Id::new(("whos-watching", uid.0)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(&name);
+            if resp.clicked() {
+                click = Some((user, resp.interact_pointer_pos().unwrap_or(r.center())));
+            }
+            shown += 1;
+            x += 32.0;
+        }
+        if missing > 0 {
+            let label = if missing == 1 { "+1 user".to_string() } else { format!("+{missing} users") };
+            ui.painter().text(pos2(x + 4.0, cy), Align2::LEFT_CENTER, label, FontId::proportional(13.0), t.text_muted);
+        }
+        if let Some((user, at)) = click {
+            self.open_profile(user, gid, at + vec2(12.0, -60.0));
+        }
     }
 
     /// Not in this call: who's here and a Join button.
@@ -494,7 +555,8 @@ impl RustCord {
     fn call_controls(&mut self, ui: &mut Ui, t: &Theme, bar: Rect, can_invite: bool) {
         use super::voice_menu::{chevron, left_half, right_half, VoiceMenuKind, MUTED_RED};
         self.voice_ui.menu_drawn = ui.ctx().cumulative_pass_nr();
-        let muted = self.self_mute || self.self_deaf;
+        // FakeDeafen's lie shows here too, as Discord's patched store would.
+        let muted = self.shown_self_mute();
         let cy = bar.center().y;
         let (btn, gap, pad) = (40.0, 8.0, 4.0);
         let group1_w = btn + 1.0 + 20.0 + pad * 2.0;
@@ -954,7 +1016,7 @@ impl RustCord {
                 }
                 if presence == Presence::InCall {
                     let flags = self.store.voice_flags.get(id).copied().unwrap_or_default();
-                    let (muted, deafened) = if is_me { (self.self_mute || self.self_deaf, self.self_deaf) } else { (flags.muted, flags.deafened) };
+                    let (muted, deafened) = if is_me { (self.shown_self_mute(), self.shown_self_deaf()) } else { (flags.muted, flags.deafened) };
                     if muted || deafened {
                         let badge = pos2(av.right() - 8.0, av.bottom() - 8.0);
                         p.circle_filled(badge, 12.0, Color32::BLACK);

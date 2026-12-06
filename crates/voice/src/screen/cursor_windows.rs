@@ -77,27 +77,28 @@ impl Pointer {
         }
     }
 
-    fn draw_physical(&mut self, frame: &mut [u8], width: u32, height: u32) {
-        let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
-        // SAFETY: `info` is a correctly sized CURSORINFO.
-        if unsafe { GetCursorInfo(&mut info) }.is_err()
-            || info.flags.0 & CURSOR_SHOWING.0 == 0
-            || info.hCursor.is_invalid()
-        {
-            return;
+    /// What Windows reports while the pointer shows over the target: its screen position and
+    /// the cursor shape. `None` while the pointer is hidden or outside the target.
+    pub(super) fn signature(&self) -> Option<(i32, i32, isize)> {
+        // SAFETY: changes this thread's awareness only, and it is restored below.
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let signature = self
+            .shown()
+            .map(|(info, _)| (info.ptScreenPos.x, info.ptScreenPos.y, info.hCursor.0 as isize));
+        if !previous.is_invalid() {
+            // SAFETY: as above.
+            unsafe { SetThreadDpiAwarenessContext(previous) };
         }
-        let point = info.ptScreenPos;
-        let Some(bounds) = self.bounds(point) else {
+        signature
+    }
+
+    fn draw_physical(&mut self, frame: &mut [u8], width: u32, height: u32) {
+        let Some((info, bounds)) = self.shown() else {
             return;
         };
+        let point = info.ptScreenPos;
         let (bounds_width, bounds_height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
-        if bounds_width <= 0
-            || bounds_height <= 0
-            || !(bounds.left..bounds.right).contains(&point.x)
-            || !(bounds.top..bounds.bottom).contains(&point.y)
-        {
-            return;
-        }
         if self.shape.as_ref().is_none_or(|shape| shape.cursor != info.hCursor) {
             self.shape = Shape::read(info.hCursor);
         }
@@ -112,6 +113,29 @@ impl Pointer {
             (width as usize, height as usize),
             (x - i64::from(shape.hotspot.0), y - i64::from(shape.hotspot.1)),
         );
+    }
+
+    /// The pointer's state and the target's screen rectangle, when the pointer shows over it.
+    fn shown(&self) -> Option<(CURSORINFO, RECT)> {
+        let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        // SAFETY: `info` is a correctly sized CURSORINFO.
+        if unsafe { GetCursorInfo(&mut info) }.is_err()
+            || info.flags.0 & CURSOR_SHOWING.0 == 0
+            || info.hCursor.is_invalid()
+        {
+            return None;
+        }
+        let point = info.ptScreenPos;
+        let bounds = self.bounds(point)?;
+        let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+        if width <= 0
+            || height <= 0
+            || !(bounds.left..bounds.right).contains(&point.x)
+            || !(bounds.top..bounds.bottom).contains(&point.y)
+        {
+            return None;
+        }
+        Some((info, bounds))
     }
 
     /// The target's screen rectangle, or `None` when the pointer is not over it.

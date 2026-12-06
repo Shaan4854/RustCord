@@ -328,6 +328,8 @@ impl AudioPlayer {
     }
 
     /// Load Discord's cached sounds; returns the URLs of those still to download.
+    /// A cached file that no longer decodes (a truncated or wrong-content
+    /// download) is treated as missing, so it is fetched again.
     pub fn load_cues(&mut self) -> Vec<String> {
         let mut missing = Vec::new();
         for cue in Cue::FILES {
@@ -335,12 +337,12 @@ impl AudioPlayer {
             if self.cue_sounds.contains_key(name) {
                 continue;
             }
-            match cue.file().and_then(|p| std::fs::read(p).ok()).filter(|b| b.len() > 256) {
-                Some(bytes) => {
-                    self.cue_sounds.insert(name, Arc::from(bytes));
-                }
-                None if !missing.contains(&cue.url()) => missing.push(cue.url()),
-                None => {}
+            let file = cue.file().and_then(|p| std::fs::read(p).ok()).filter(|b| b.len() > 256);
+            let bytes: Option<Arc<[u8]>> = file.map(Arc::from);
+            if let Some(bytes) = bytes.filter(|b| decode(b.clone()).is_ok()) {
+                self.cue_sounds.insert(name, bytes);
+            } else if !missing.contains(&cue.url()) {
+                missing.push(cue.url());
             }
         }
         missing

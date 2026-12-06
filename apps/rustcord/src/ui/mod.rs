@@ -295,6 +295,21 @@ impl RustCord {
                 self.guild_bar(ui)
             });
         self.perf.add("servers", start);
+        // Rencord's BetterFolders: the open folders' servers in a column of
+        // their own, right of the rail.
+        if self.better_folders_sidebar() && !self.expanded_folders.is_empty() {
+            let start = std::time::Instant::now();
+            SidePanel::left("folder_sidebar")
+                .exact_width(GUILD_BAR)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::none().fill(fill(t.bg_tertiary)))
+                .show(ctx, |ui| {
+                    paint_theme_surface(ctx, ui.painter(), ui.max_rect(), 0.0, surface::FRAME, &t);
+                    self.folder_sidebar(ui)
+                });
+            self.perf.add("folders", start);
+        }
         // Notices sit above the channel list and chat, right of the server list.
         let notice = self.voice_notice_shown();
         self.voice_notice_ui(ctx);

@@ -4,7 +4,7 @@ use super::{format_timestamp, paint_avatar, paint_status_dot};
 use crate::app::RustCord;
 use crate::store::{ListItem, Store};
 use crate::style::{bold, icon, icon_font};
-use discord::model::{Id, Message, User};
+use discord::model::{channel_kind, Id, Message, User};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Frame, Margin, Order, Rect, RichText, ScrollArea, Sense, Stroke, Ui,
 };
@@ -54,6 +54,8 @@ impl RustCord {
         let mut menu: Option<(User, egui::Pos2)> = None;
         let mut need_more = false;
         let mut loaded_items = 0;
+        // A member row's voice channel link (below) was clicked.
+        let mut join_channel: Option<Id> = None;
         ScrollArea::vertical().id_salt(("members", ch.0)).auto_shrink([false, false]).show(ui, |ui| {
             // Discord: rows exactly 44 px apart, each group heading 20 px below.
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -107,6 +109,15 @@ impl RustCord {
                     Some(ListItem::Member { user, nick, roles: member_roles, presence, boosting_since, .. }) => {
                         let styled = self.user_in(user, Some(gid));
                         let user: &discord::model::User = &styled;
+                        // The list's copy is the last sync's snapshot; PRESENCE_UPDATEs
+                        // land in the store, and Discord's rows read those (that is
+                        // also what makes a status change show without a resync).
+                        let live = self.store.presences.get(&user.id).unwrap_or(presence);
+                        // Someone in a voice channel of this server: Discord shows the
+                        // channel's name under theirs, underlined, and clicking it joins.
+                        let voice = self.store.voice_channel_of(user.id).filter(|c| {
+                            self.store.channels.get(c).is_some_and(|c| c.guild_id == Some(gid) && channel_kind::is_voice(c.kind))
+                        });
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), super::dense(44.0)), Sense::click());
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                         if !ui.is_rect_visible(rect) {
@@ -133,9 +144,9 @@ impl RustCord {
                             egui::Image::new(deco).paint_at(ui, av.expand(av.width() * 0.1));
                         }
                         if !dim {
-                            paint_status_dot(ui, av.right_bottom() - vec2(3.0, 3.0), 5.0, if presence.on_mobile() { "mobile" } else { &presence.status }, if resp.hovered() { t.bg_hover } else { t.bg_primary });
+                            paint_status_dot(ui, av.right_bottom() - vec2(3.0, 3.0), 5.0, if live.on_mobile() { "mobile" } else { &live.status }, if resp.hovered() { t.bg_hover } else { t.bg_primary });
                         }
-                        let sub = super::SubLine::of(presence);
+                        let sub = super::SubLine::of(live);
                         let painter = ui.painter_at(inner.with_max_x(inner.right() - 4.0));
                         let font = super::name_font(user, crate::style::medium(16.0));
                         let has_role_color = self.store.role_color(Some(gid), member_roles).is_some();
@@ -176,14 +187,33 @@ impl RustCord {
                             x = gem.right();
                         }
                         if let Some(color_by_status) = platform_cfg {
-                            super::paint_platform_indicators(ui, &painter, x + 5.0, y, &presence.client_status, color_by_status, t.text_muted, &resp);
+                            super::paint_platform_indicators(ui, &painter, x + 5.0, y, &live.client_status, color_by_status, t.text_muted, &resp);
                         }
-                        if let Some(sub) = &sub {
+                        let mut link_rect = None;
+                        if let Some(ch) = voice {
+                            // Discord's voice line: speaker glyph, the channel name
+                            // underlined; a click on it joins that channel.
+                            let label = self.store.channels.get(&ch).map(Store::channel_label).unwrap_or_default();
+                            let x = av.right() + 12.0;
+                            let y = inner.center().y + 9.0;
+                            painter.text(pos2(x + 7.0, y), Align2::CENTER_CENTER, icon::SPEAK, icon_font(13.0), t.text_muted);
+                            let text = super::paint_text_emoji(ui, &painter, pos2(x + 18.0, y), &label, FontId::proportional(14.0), t.text_muted);
+                            painter.hline(text.x_range(), text.bottom() + 1.5, Stroke::new(1.0_f32, t.text_muted));
+                            let hit = Rect::from_min_max(pos2(x, y - 10.0), pos2(text.right(), y + 10.0));
+                            if ui.rect_contains_pointer(hit) {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            link_rect = Some(hit);
+                        } else if let Some(sub) = &sub {
                             sub.paint(ui, &painter, pos2(av.right() + 12.0, inner.center().y + 9.0), t.text_muted);
                         }
                         ui.set_opacity(opacity);
                         if resp.clicked() {
-                            open = Some((user.clone(), rect.left_top()));
+                            let on_link = link_rect.is_some_and(|r| resp.interact_pointer_pos().is_some_and(|p| r.contains(p)));
+                            match voice.filter(|_| on_link) {
+                                Some(ch) => join_channel = Some(ch),
+                                None => open = Some((user.clone(), rect.left_top())),
+                            }
                         }
                         if resp.secondary_clicked() {
                             menu = Some((user.clone(), resp.interact_pointer_pos().unwrap_or(rect.center())));
@@ -215,6 +245,9 @@ impl RustCord {
                 *w += 1;
                 self.subscribe_members(ch);
             }
+        }
+        if let Some(ch) = join_channel {
+            self.join_voice(ch);
         }
         if let Some((user, at)) = open {
             self.open_profile(user, Some(gid), at - vec2(352.0, 0.0));

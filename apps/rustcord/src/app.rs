@@ -256,6 +256,8 @@ pub struct RustCord {
     /// "Looking for accounts you've blocked or ignored?" still showing.
     pub blocked_notice: bool,
     pub expanded_folders: HashSet<u64>,
+    /// The server BetterFolders last switched to, for its folder clicks.
+    pub better_folders_last_guild: Option<Id>,
     /// RustCord-only preferences (zoom, reduced motion, clock).
     pub prefs: crate::features::LocalPrefs,
     /// Account menu (click your own avatar in the user panel).
@@ -353,6 +355,10 @@ pub struct RustCord {
     /// User panel mic / headphone buttons.
     pub self_mute: bool,
     pub self_deaf: bool,
+    /// What Discord was last told about your mic / headphones / camera (a
+    /// plugin may lie: see `voice_tell`), and whether FakeDeafen was on.
+    pub last_voice_tell: Option<rencord::OwnVoiceState>,
+    pub last_fake_deafen: bool,
     /// "Set a custom status" dialog: (text, emoji kept from before).
     pub custom_status_dialog: Option<String>,
     /// Discord's "Reactions" dialog (who reacted with what).
@@ -669,6 +675,7 @@ impl RustCord {
             dm_menu: None,
             blocked_notice,
             expanded_folders,
+            better_folders_last_guild: None,
             prefs,
             account_menu: None,
             accounts,
@@ -718,6 +725,8 @@ impl RustCord {
             profile_requested: HashSet::new(),
             self_mute: false,
             self_deaf: false,
+            last_voice_tell: None,
+            last_fake_deafen: false,
             custom_status_dialog: None,
             reactions_dialog: None,
             viewer: None,
@@ -1702,7 +1711,14 @@ impl RustCord {
             "READY" => {
                 self.gateway_session = d["session_id"].as_str().map(String::from);
                 // Discord's sounds: from the cache, or fetched from Discord now.
-                for url in self.audio.load_cues() {
+                let missing = self.audio.load_cues();
+                log::info!(
+                    "sounds: {} of {} Discord cues ready, {} to download",
+                    crate::audio::Cue::FILES.len() - missing.len(),
+                    crate::audio::Cue::FILES.len(),
+                    missing.len()
+                );
+                for url in missing {
                     self.backend.send(Command::FetchBytes(url));
                 }
                 // Calls don't survive a new session; Discord announces the live ones again.
@@ -2916,6 +2932,25 @@ impl RustCord {
         self.backend.send(Command::FetchProfile { user, guild });
     }
 
+    /// Refresh in a server's menu: forget the member list cached for that
+    /// server and ask Discord again, so its rows (and anything the last
+    /// sync missed) are fetched from scratch. Statuses and voice states are
+    /// live already; this is for a list that came back incomplete.
+    pub fn refresh_guild(&mut self, guild: Id) {
+        self.store.member_lists.retain(|(g, _), _| *g != guild);
+        let elsewhere: std::collections::HashSet<Id> = self
+            .member_windows
+            .keys()
+            .copied()
+            .filter(|c| self.store.channels.get(c).and_then(|c| c.guild_id) != Some(guild))
+            .collect();
+        self.member_windows.retain(|c, _| elsewhere.contains(c));
+        if let Some(ch) = self.current_channel.filter(|c| self.store.channels.get(c).and_then(|c| c.guild_id) == Some(guild)) {
+            self.subscribe_members(ch);
+        }
+        self.toast("Refreshing the server…", false);
+    }
+
     /// Ask Discord for this channel's member list (and typing events).
     pub fn subscribe_members(&mut self, channel: Id) {
         let Some(guild) = self.store.channels.get(&channel).and_then(|c| c.guild_id) else { return };
@@ -3088,7 +3123,8 @@ impl RustCord {
             ..Default::default()
         };
 
-        if !self.rencord.before_send(&mut out) {
+        let locked = self.locked_emoji(&out.content, channel);
+        if !self.rencord.before_send(&mut out, &locked) {
             self.toast("A Rencord plugin blocked this message.", false);
             return;
         }
@@ -3178,7 +3214,8 @@ impl RustCord {
             self.backend.send(Command::Delete { channel: e.channel, id: e.msg });
             return;
         }
-        if !self.rencord.before_edit(e.channel, &mut e.text) {
+        let locked = self.locked_emoji(&e.text, e.channel);
+        if !self.rencord.before_edit(e.channel, &mut e.text, &locked) {
             self.toast("A Rencord plugin blocked this edit.", false);
             return;
         }

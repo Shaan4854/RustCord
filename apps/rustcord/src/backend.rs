@@ -5,6 +5,7 @@ use discord::gateway::{self, GatewayCommand, GatewayEvent};
 use discord::model::{Id, Message, OutgoingMessage, ReactionEmoji, UserProfile};
 use discord::Http;
 use eframe::egui;
+use rencord::OwnVoiceState;
 use std::collections::VecDeque;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
@@ -113,15 +114,18 @@ pub enum Command {
     /// Nitro subscriptions (for Nitro Home).
     FetchNitro,
     /// Ask the gateway to put you in (or take you out of: `channel` None) a
-    /// voice channel: op 4.
-    VoiceState { guild: Option<Id>, channel: Option<Id>, mute: bool, deaf: bool },
+    /// voice channel: op 4. `mute` / `deaf` are your real state (the call is
+    /// set up with them); `tell` is what the gateway is told instead
+    /// (Rencord's FakeDeafen).
+    VoiceState { guild: Option<Id>, channel: Option<Id>, mute: bool, deaf: bool, tell: OwnVoiceState },
     /// Both halves of the voice credentials arrived: start the call.
     /// `gen` tags the call's events, so a replaced call's late events are ignored.
     VoiceConnect { gen: u64, user: Id, session_id: String, token: String, endpoint: String, server: Id, channel: Id },
     /// End the call (the op 4 to leave is sent separately).
     VoiceDisconnect,
-    /// Mute / deafen changed: applied to the running call and sent as one voice state.
-    VoiceSelfState { mute: bool, deaf: bool },
+    /// Mute / deafen changed: applied to the running call and sent as one
+    /// voice state. `mute` / `deaf` are real; `tell` is what Discord is told.
+    VoiceSelfState { mute: bool, deaf: bool, tell: OwnVoiceState },
     /// Look at what your Spotify is playing and put it in (or take it out of) your
     /// presence. `share`: "Share your detected activities" is on.
     SpotifyPoll { share: bool, user: Id, fresh: bool },
@@ -740,6 +744,8 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
     let mut voice_where: Option<(Option<Id>, Id, bool, bool)> = None;
     // Your camera is on in the call (voice states say so: `self_video`).
     let mut video_on = false;
+    // What op 4 says about you, when a Rencord plugin overrides it.
+    let mut voice_tell: Option<(bool, bool, bool)> = None;
     let voice_state = |guild: Option<Id>, channel: Option<Id>, mute: bool, deaf: bool, video: bool| {
         serde_json::json!({
             "op": 4,
@@ -1075,15 +1081,17 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     em.emit(Event::Shop(http.collectibles_shop().await.map_err(|e| format!("{e:#}"))));
                 });
             }
-            Command::VoiceState { guild, channel, mute, deaf } => {
+            Command::VoiceState { guild, channel, mute, deaf, tell } => {
                 voice_where = channel.map(|c| (guild, c, mute, deaf));
+                voice_tell = channel.map(|_| (tell.mute, tell.deaf, tell.video));
                 // (Joining, leaving and rejoining all start without the camera: the
                 // call that was sending it is over.)
                 if std::mem::take(&mut video_on) {
                     em.emit(Event::Camera(Ok(None)));
                 }
                 if let Some(g) = &gateway {
-                    let _ = g.send(GatewayCommand::Send(voice_state(guild, channel, mute, deaf, false)));
+                    let (m, d, v) = voice_tell.unwrap_or((mute, deaf, false));
+                    let _ = g.send(GatewayCommand::Send(voice_state(guild, channel, m, d, v)));
                 }
             }
             Command::VoiceConnect { gen, user, session_id, token, endpoint, server, channel } => {
@@ -1362,12 +1370,13 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 };
                 if video_on != was_on {
                     if let (Some((guild, channel, mute, deaf)), Some(g)) = (voice_where, &gateway) {
-                        let _ = g.send(GatewayCommand::Send(voice_state(guild, Some(channel), mute, deaf, video_on)));
+                        let (m, d, v) = voice_tell.unwrap_or((mute, deaf, video_on));
+                        let _ = g.send(GatewayCommand::Send(voice_state(guild, Some(channel), m, d, v)));
                     }
                 }
                 em.emit(Event::Camera(result));
             }
-            Command::VoiceSelfState { mute, deaf } => {
+            Command::VoiceSelfState { mute, deaf, tell } => {
                 // The device gates first (what you hear and send changes at once), then one
                 // voice state update tells Discord and everyone else.
                 if let Some(c) = &call {
@@ -1376,7 +1385,8 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 }
                 if let (Some((guild, channel, _, _)), Some(g)) = (voice_where, &gateway) {
                     voice_where = Some((guild, channel, mute, deaf));
-                    let _ = g.send(GatewayCommand::Send(voice_state(guild, Some(channel), mute, deaf, video_on)));
+                    voice_tell = Some((tell.mute, tell.deaf, tell.video));
+                    let _ = g.send(GatewayCommand::Send(voice_state(guild, Some(channel), tell.mute, tell.deaf, tell.video)));
                 } else {
                     log::warn!("voice: mute/deafen changed but no voice channel is known to the backend");
                 }

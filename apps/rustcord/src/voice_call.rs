@@ -735,7 +735,8 @@ impl RustCord {
             self.backend.send(Command::VoiceUserVolume { user: Id(user), volume: self.voice_ui.playback_gain(Id(user)) });
         }
         log::info!("voice: joining channel {channel} (mute {} deaf {})", self.self_mute, self.self_deaf);
-        self.backend.send(Command::VoiceState { guild, channel: Some(channel), mute: self.self_mute, deaf: self.self_deaf });
+        let tell = self.voice_tell();
+        self.backend.send(Command::VoiceState { guild, channel: Some(channel), mute: self.self_mute, deaf: self.self_deaf, tell });
     }
 
     /// Show the call you're in: the voice channel's page (a DM call shows the DM).
@@ -753,7 +754,8 @@ impl RustCord {
         log::info!("voice: leaving channel {}", v.channel);
         self.voice_cue(crate::audio::Cue::Leave);
         self.backend.send(Command::VoiceDisconnect);
-        self.backend.send(Command::VoiceState { guild: v.guild, channel: None, mute: self.self_mute, deaf: self.self_deaf });
+        let tell = self.voice_tell();
+        self.backend.send(Command::VoiceState { guild: v.guild, channel: None, mute: self.self_mute, deaf: self.self_deaf, tell });
     }
 
     /// Mute / deafen changed in the user panel.
@@ -761,7 +763,10 @@ impl RustCord {
         if self.voice.is_some() {
             // Deafening mutes too, as in Discord's own voice states.
             log::info!("voice: self mute {} deaf {}", self.self_mute || self.self_deaf, self.self_deaf);
-            self.backend.send(Command::VoiceSelfState { mute: self.self_mute || self.self_deaf, deaf: self.self_deaf });
+            let tell = self.voice_tell();
+            // Sent here already, so the per-frame check below has nothing to do.
+            self.last_voice_tell = Some(tell);
+            self.backend.send(Command::VoiceSelfState { mute: self.self_mute || self.self_deaf, deaf: self.self_deaf, tell });
         }
     }
 
@@ -934,9 +939,48 @@ impl RustCord {
         }
     }
 
+    /// What Discord is told about your mic, headphones and camera: your real
+    /// state, unless a Rencord plugin (FakeDeafen) says otherwise.
+    fn voice_tell(&mut self) -> rencord::OwnVoiceState {
+        let mut tell = rencord::OwnVoiceState {
+            mute: self.self_mute || self.self_deaf,
+            deaf: self.self_deaf,
+            video: self.camera.on.is_some(),
+        };
+        self.rencord.before_voice_state(&mut tell);
+        tell
+    }
+
+    /// FakeDeafen's "Mute your microphone": really mute when the lie starts.
+    fn fake_deafen_mutes(&self) -> bool {
+        self.rencord
+            .enabled(rencord::plugins::fake_deafen::ID)
+            .is_some_and(|e| e.settings.bool("muteUponFakeDeafen"))
+    }
+
     /// Drives rejoins and the join timeout; cheap, runs every frame.
     pub fn voice_tick(&mut self) {
         let now = Instant::now();
+        let mut tell = self.voice_tell();
+        // A plugin can change what Discord is told (FakeDeafen) without any
+        // mute button being pressed: say so as soon as it changes.
+        let connected = self.voice.as_ref().is_some_and(|v| v.connected);
+        let faking = self.fake_deafen_on();
+        if !connected {
+            self.last_voice_tell = None;
+        } else {
+            if faking && !self.last_fake_deafen && self.fake_deafen_mutes() && !self.self_mute {
+                log::info!("voice: muting for the fake deafen");
+                self.self_mute = true;
+                self.voice_cue(crate::audio::Cue::Mute);
+            }
+            tell = self.voice_tell();
+            if self.last_voice_tell != Some(tell) {
+                self.last_voice_tell = Some(tell);
+                self.backend.send(Command::VoiceSelfState { mute: self.self_mute || self.self_deaf, deaf: self.self_deaf, tell });
+            }
+        }
+        self.last_fake_deafen = faking;
         // Send at the channel's bitrate, as Discord clients do; it can change mid-call.
         if let Some(v) = self.voice.as_ref() {
             let bitrate = self.voice_bitrate(v.guild, v.channel);
@@ -955,7 +999,7 @@ impl RustCord {
                     None if now >= r.due => {
                         r.left_at = Some(now);
                         v.leave_pending = true;
-                        self.backend.send(Command::VoiceState { guild: v.guild, channel: None, mute: self.self_mute, deaf: self.self_deaf });
+                        self.backend.send(Command::VoiceState { guild: v.guild, channel: None, mute: self.self_mute, deaf: self.self_deaf, tell });
                         wake = Some(Duration::from_millis(200));
                     }
                     None => wake = Some(r.due - now),
@@ -963,7 +1007,7 @@ impl RustCord {
                         log::info!("voice: rejoining ({})", r.why);
                         v.rejoin = None;
                         v.joined_at = now;
-                        self.backend.send(Command::VoiceState { guild: v.guild, channel: Some(v.channel), mute: self.self_mute, deaf: self.self_deaf });
+                        self.backend.send(Command::VoiceState { guild: v.guild, channel: Some(v.channel), mute: self.self_mute, deaf: self.self_deaf, tell });
                         wake = Some(Duration::from_millis(500));
                     }
                     Some(_) => wake = Some(Duration::from_millis(200)),
@@ -1049,7 +1093,8 @@ impl RustCord {
                         self.voice_cue(crate::audio::Cue::Leave);
                         self.toast(format!("Voice disconnected: {r}"), true);
                         let guild = self.store.channels.get(&channel).and_then(|c| c.guild_id);
-                        self.backend.send(Command::VoiceState { guild, channel: None, mute: self.self_mute, deaf: self.self_deaf });
+                        let tell = self.voice_tell();
+                        self.backend.send(Command::VoiceState { guild, channel: None, mute: self.self_mute, deaf: self.self_deaf, tell });
                     }
                     // A failure that a rejoin can't fix (the channel can't be joined the way
                     // RustCord joins calls): say so at once instead of retrying for a minute.

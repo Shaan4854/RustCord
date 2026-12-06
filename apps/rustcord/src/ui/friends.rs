@@ -137,6 +137,7 @@ enum FriendAction {
     Profile(Id, egui::Pos2),
     Menu(Id, egui::Pos2),
     Guild(Id),
+    JoinVoice(Id),
     Tab(FriendsTab),
     DismissNotice,
 }
@@ -551,6 +552,8 @@ impl RustCord {
                 self.friends_open = false;
                 self.select_guild(Some(g));
             }
+            // Discord's voice card: the underlined channel name joins the call itself.
+            Some(FriendAction::JoinVoice(channel)) => self.join_voice(channel),
             Some(FriendAction::Tab(tab)) => {
                 self.friends_tab = tab;
                 self.friend_menu = None;
@@ -827,7 +830,21 @@ impl RustCord {
             let text_right = body.right() - 16.0 - avatars as f32 * 22.0 - 8.0;
             let p = ui.painter_at(Rect::from_min_max(body.min, pos2(text_right, body.bottom())));
             super::paint_text_emoji(ui, &p, pos2(icon_r.right() + 12.0, icon_r.top() + 8.0), &guild.name, strong(14.0), t.header_primary);
-            super::paint_text_emoji(ui, &p, pos2(icon_r.right() + 12.0, icon_r.top() + 25.0), &channel, FontId::proportional(12.0), t.text_muted);
+            let channel_rect = super::paint_text_emoji(ui, &p, pos2(icon_r.right() + 12.0, icon_r.top() + 25.0), &channel, FontId::proportional(12.0), t.text_muted);
+            // Discord underlines the channel name on hover: one click joins the call itself,
+            // rather than only opening the server.
+            let link = ui.interact(
+                channel_rect.expand2(vec2(1.0, 2.0)),
+                egui::Id::new(("voice_card_channel", v.channel.0)),
+                Sense::click(),
+            );
+            if link.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().hline(channel_rect.x_range(), channel_rect.bottom() + 1.0, Stroke::new(1.0_f32, t.text_muted));
+            }
+            if link.clicked() {
+                action = Some(FriendAction::JoinVoice(v.channel));
+            }
             // Who's in there, right-aligned and overlapping.
             for (i, u) in v.members.iter().take(3).enumerate() {
                 let user = self.store.users.get(u).cloned().unwrap_or_default();
@@ -835,7 +852,7 @@ impl RustCord {
                 ui.painter().circle_filled(c, 13.5, t.bg_secondary_alt);
                 paint_avatar(ui, Rect::from_center_size(c, vec2(24.0, 24.0)), Some(user.avatar_or_default(48)), user.display_name());
             }
-            if resp.clicked() && resp.interact_pointer_pos().is_some_and(|p| body.contains(p)) {
+            if action.is_none() && resp.clicked() && !link.hovered() && resp.interact_pointer_pos().is_some_and(|p| body.contains(p)) {
                 action = Some(FriendAction::Guild(guild.id));
             }
         }
